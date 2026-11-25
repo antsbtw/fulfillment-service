@@ -149,6 +149,21 @@ func EnsureRefundRevocationSchema(ctx context.Context, pool *pgxpool.Pool) error
 	return nil
 }
 
+// EnsureMixedSourceSchema 幂等地加迁移 014 的两列(vpn_provisions.sources / platform_period_end)。
+// 新码读路径 vpnColumns 含这两列,所以必须在服务起来前确保;只加列,老代码不读,可回滚。
+func EnsureMixedSourceSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	stmts := []string{
+		`ALTER TABLE fulfillment.vpn_provisions ADD COLUMN IF NOT EXISTS sources VARCHAR(128) NOT NULL DEFAULT ''`,
+		`ALTER TABLE fulfillment.vpn_provisions ADD COLUMN IF NOT EXISTS platform_period_end TIMESTAMPTZ`,
+	}
+	for _, q := range stmts {
+		if _, err := pool.Exec(ctx, q); err != nil {
+			return fmt.Errorf("ensure mixed source schema (migration 014): %w (stmt: %.70s)", err, q)
+		}
+	}
+	return nil
+}
+
 // EnsureHostingOneLivePerUser 幂等地建迁移 013 的部分唯一索引(每个账号最多一条在用托管开通记录)。
 // 存量若已有重复行,建索引会失败;调用方只记日志不退出,应用层的先查后建仍然有效。
 func EnsureHostingOneLivePerUser(ctx context.Context, pool *pgxpool.Pool) error {

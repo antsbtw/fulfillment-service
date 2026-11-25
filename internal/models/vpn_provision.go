@@ -91,6 +91,14 @@ type VPNProvision struct {
 	// plan_tier/service_tier 推导（见 EffectiveProductFace），兼容未回填/测试构造的行。
 	ProductFace string
 
+	// Sources 这条线路由哪些渠道组成(迁移 014,2026-11-25):渠道名去重排序后逗号连接,如 "apple,stripe"。
+	// 空值视为只有 Channel 一个来源(存量行未回填)。用途:订阅(apple/google)与订购(stripe/gift_card/credit…)
+	// 混在同一条线路上时,平台续费改走叠加,不再新开一期把订购的部分覆盖掉。
+	// 见 document/DESIGN_2026-11-25_MIXED_SOURCE_STACKING.md。
+	Sources string
+	// PlatformPeriodEnd 最近一次处理过的 Apple / Google 周期结束时间(按秒截断)。混合线路上按它判重放。
+	PlatformPeriodEnd *time.Time
+
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }

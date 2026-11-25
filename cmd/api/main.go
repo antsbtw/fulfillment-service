@@ -43,6 +43,10 @@ func main() {
 		log.Fatalf("Failed to ensure campaign schema (migration 010): %v", err)
 	}
 	log.Println("vpn_provisions.product_face / campaign_grants schema ensured (migration 010)")
+	// 迁移 014(vpn_provisions.sources / platform_period_end):新码读路径依赖,起服务前确保。
+	if err := db.EnsureMixedSourceSchema(context.Background(), pool); err != nil {
+		log.Fatalf("Failed to ensure mixed source schema (migration 014): %v", err)
+	}
 	if err := db.EnsureRefundRevocationSchema(context.Background(), pool); err != nil {
 		log.Fatalf("Failed to ensure refund revocation schema: %v", err)
 	}

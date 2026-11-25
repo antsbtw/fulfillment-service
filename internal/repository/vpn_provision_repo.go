@@ -24,7 +24,8 @@ const vpnColumns = `id, user_id, subscription_id, channel,
 	business_type, service_tier, otun_uuid, plan_tier, status,
 	traffic_limit, traffic_used, expire_at,
 	email, device_id, granted_by, note, is_current,
-	created_at, updated_at, COALESCE(product_face, 'basic')`
+	created_at, updated_at, COALESCE(product_face, 'basic'),
+	COALESCE(sources, ''), platform_period_end`
 
 // notCampaign 是不分区（user 级）查询的默认谓词：campaign 面对 basic/residential 的既有读写路径
 // 完全不可见（IMPL_PROMPT §2 "basic 分区显式排除 campaign" + 契约 C2）。
@@ -39,13 +40,13 @@ func (r *VPNProvisionRepository) Create(ctx context.Context, vp *models.VPNProvi
 			business_type, service_tier, otun_uuid, plan_tier, status,
 			traffic_limit, traffic_used, expire_at,
 			email, device_id, granted_by, note, is_current,
-			product_face
+			product_face, sources, platform_period_end
 		) VALUES (
 			$1, $2, $3, $4,
 			$5, $6, $7, $8, $9,
 			$10, $11, $12,
 			$13, $14, $15, $16, $17,
-			$18
+			$18, $19, $20
 		)
 	`
 	// product_face 缺省按 (plan_tier, service_tier) 推导（与迁移 010 回填口径一致）。
@@ -57,7 +58,7 @@ func (r *VPNProvisionRepository) Create(ctx context.Context, vp *models.VPNProvi
 		vp.BusinessType, vp.ServiceTier, vp.OtunUUID, vp.PlanTier, vp.Status,
 		vp.TrafficLimit, vp.TrafficUsed, vp.ExpireAt,
 		vp.Email, vp.DeviceID, vp.GrantedBy, vp.Note, vp.IsCurrent,
-		vp.ProductFace,
+		vp.ProductFace, vp.Sources, vp.PlatformPeriodEnd,
 	)
 	if err != nil {
 		return fmt.Errorf("insert vpn_provision: %w", err)
@@ -300,7 +301,7 @@ func (r *VPNProvisionRepository) Update(ctx context.Context, vp *models.VPNProvi
 			traffic_limit = $8, traffic_used = $9, expire_at = $10,
 			email = $11, device_id = $12, granted_by = $13, note = $14,
 			is_current = $15, updated_at = NOW(),
-			product_face = $17
+			product_face = $17, sources = $18, platform_period_end = $19
 		WHERE id = $16
 	`
 	// product_face 随 (plan_tier, service_tier) 重算：旧路径原地续期/升降级会改 service_tier
@@ -312,7 +313,7 @@ func (r *VPNProvisionRepository) Update(ctx context.Context, vp *models.VPNProvi
 		vp.OtunUUID, vp.PlanTier, vp.Status,
 		vp.TrafficLimit, vp.TrafficUsed, vp.ExpireAt,
 		vp.Email, vp.DeviceID, vp.GrantedBy, vp.Note,
-		vp.IsCurrent, vp.ID, vp.ProductFace,
+		vp.IsCurrent, vp.ID, vp.ProductFace, vp.Sources, vp.PlatformPeriodEnd,
 	)
 	if err != nil {
 		return fmt.Errorf("update vpn_provision: %w", err)
@@ -408,6 +409,7 @@ func (r *VPNProvisionRepository) scanOne(row pgx.Row) (*models.VPNProvision, err
 		&vp.TrafficLimit, &vp.TrafficUsed, &vp.ExpireAt,
 		&vp.Email, &vp.DeviceID, &vp.GrantedBy, &vp.Note, &vp.IsCurrent,
 		&vp.CreatedAt, &vp.UpdatedAt, &vp.ProductFace,
+		&vp.Sources, &vp.PlatformPeriodEnd,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -428,6 +430,7 @@ func (r *VPNProvisionRepository) scanMany(rows pgx.Rows) ([]*models.VPNProvision
 			&vp.TrafficLimit, &vp.TrafficUsed, &vp.ExpireAt,
 			&vp.Email, &vp.DeviceID, &vp.GrantedBy, &vp.Note, &vp.IsCurrent,
 			&vp.CreatedAt, &vp.UpdatedAt, &vp.ProductFace,
+			&vp.Sources, &vp.PlatformPeriodEnd,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("scan vpn_provision row: %w", err)

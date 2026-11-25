@@ -404,6 +404,13 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 				req.SubscriptionID, existingBySubID.ID, existingBySubID.UserID, req.UserID)
 			existingBySubID = nil
 		}
+		// ★混合线路(含订购来源)上的平台请求(2026-11-25):这里的两种短路都按"平台周期 vs 线路到期"判断,
+		// 叠加后线路到期跑到平台周期前面,会把真正的下一次续费当成重放丢掉。交给下面按 platform_period_end 判。
+		if existingBySubID != nil && platformChannel(req.Channel) && hasPurchaseSource(existingBySubID) {
+			log.Printf("[VPNService] subscription=%s provision=%s has purchase source (sources=%q), skipping period short-circuit; mixed-source check below",
+				req.SubscriptionID, existingBySubID.ID, existingBySubID.Sources)
+			existingBySubID = nil
+		}
 		if existingBySubID != nil && existingBySubID.Status == models.VPNProvisionStatusActive && existingBySubID.OtunUUID != nil {
 			incomingServiceTier := models.MapPlanToServiceTier(req.PlanTier)
 			tierUnchanged := existingBySubID.ServiceTier == incomingServiceTier &&
@@ -476,6 +483,31 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 		span := s.expireSpanOf(req)
 		trafficLimit := s.calculateTrafficLimit(req.PlanTier, req.TrafficLimit)
 
+		// ★混合来源(2026-11-25):平台请求进来、线路未到期且含订购来源 → 判重放,不是重放就叠加(见 mixed_source.go)。
+		mixedStack := false
+		var mixedLive *client.VPNUserInfo
+		if platformChannel(req.Channel) && hasPurchaseSource(existing) {
+			live, lerr := s.otunClient.GetUser(ctx, vpnUserID)
+			if lerr != nil {
+				log.Printf("[VPNService] mixed-source: otun-manager GetUser failed (uuid=%s), falling back to projection row: %v", vpnUserID, lerr)
+				live = nil
+			}
+			if lineStillActive(existing, live, time.Now()) {
+				if s.mixedPlatformReplay(ctx, req, existing, models.PartitionFace(reqIsResidential)) {
+					log.Printf("[VPNService] mixed-source: %s period_end=%v already applied on provision=%s (platform_period_end=%v), replay — skipping",
+						req.Channel, req.PeriodEnd, existing.ID, existing.PlatformPeriodEnd)
+					return &models.ProvisionResponse{
+						ResourceID: existing.ID,
+						Status:     models.StatusActive,
+						VPNUserID:  vpnUserID,
+						Message:    "Already provisioned (idempotent)",
+					}, nil
+				}
+				mixedStack = true
+				mixedLive = live
+			}
+		}
+
 		// Determine expiration strategy by channel:
 		// - apple/google: platform manages renewal cycle, always fresh period
 		// - trial/gift: independent grants, always fresh period
@@ -485,6 +517,18 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 		stacked := false // 付费同渠道叠加：true 时上限已累加、下发不清零已用
 		switch req.Channel {
 		case "apple", "google", "trial", "gift":
+			if mixedStack {
+				// 与 Stripe 再购同一套叠加:上限累加、到期 + 1 个自然月、已用保留。
+				expireAt, trafficLimit, stacked = resolvePaidStacking(existing, mixedLive, time.Now(), platformStackSpan(), trafficLimit)
+				if !stacked {
+					// 基准刚好到期(判断与此处之间跨过到期点):按平台周期新开一期,与原逻辑一致。
+					expireAt = span.endFrom(time.Now())
+					log.Printf("[VPNService] mixed-source: base expired at stacking time, fresh period expire=%s", expireAt.Format(time.RFC3339))
+				} else {
+					logMixedStack(req, vpnUserID, existing, expireAt, trafficLimit)
+				}
+				break
+			}
 			if inherit != nil {
 				// 同一期重新开通：沿用原到期/流量；同账号换回时保留已用流量。
 				expireAt, trafficLimit, stacked = inherit.expireAt, inherit.trafficLimit, inherit.sameUser
@@ -520,8 +564,23 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 			}
 		}
 
+		// 来源与平台周期(迁移 014):先于下面对 existing 的原地修改算好。
+		newSources := nextSources(existing, req.Channel, stacked)
+		newPlatformPeriodEnd := nextPlatformPeriodEnd(existing, req, stacked)
+		// 叠加回写 subscription-service(notifyVPNStacked)只给订购用:
+		//   - 平台请求混合叠加不回写——平台订阅的账期以 Apple/Google 为准,不能被延到我们叠加算出的日期;
+		//   - 订购叠加到平台订阅上时,不把平台订阅标 merged(它还在由平台续费,标了会退出"活跃订阅"判定)。
+		notifyStacked := stacked && !platformChannel(req.Channel)
+		if platformChannel(existing.Channel) {
+			baseSubscriptionID = ""
+		}
+
 		if err := s.syncOtunUserQuota(ctx, vpnUserID, serviceTier, req.UserID, req.UserEmail, trafficLimit, expireAt, stacked); err != nil {
 			log.Printf("[VPNService] Warning: failed to update existing VPN user: %v", err)
+			if mixedStack {
+				// 混合叠加没写进 otun 就不能记 platform_period_end,否则平台重发这一期会被当成重放、这个月白付。
+				return nil, fmt.Errorf("mixed-source stacking: update otun user %s: %w", vpnUserID, err)
+			}
 		} else {
 			log.Printf("[VPNService] Updated existing VPN user %s: expire=%s, traffic=%d",
 				vpnUserID, expireAt.Format(time.RFC3339), trafficLimit)
@@ -550,11 +609,14 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 				Email:          req.UserEmail,
 				DeviceID:       req.DeviceID,
 				IsCurrent:      true,
+				// ★渠道一变就新建一行:靠 sources 把"这条线里还有哪些来源"带过来(迁移 014)。
+				Sources:           newSources,
+				PlatformPeriodEnd: newPlatformPeriodEnd,
 			}
 			if err := s.vpnRepo.Create(ctx, newVP); err != nil {
 				log.Printf("[VPNService] Warning: failed to create new provision: %v", err)
 			}
-			if stacked {
+			if notifyStacked {
 				s.notifyVPNStacked(ctx, req.SubscriptionID, newProvisionID, expireAt, baseSubscriptionID)
 			}
 
@@ -579,8 +641,10 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 		existing.ServiceTier = serviceTier
 		existing.PlanTier = req.PlanTier
 		existing.Status = models.VPNProvisionStatusActive
+		existing.Sources = newSources
+		existing.PlatformPeriodEnd = newPlatformPeriodEnd
 		s.vpnRepo.Update(ctx, existing)
-		if stacked {
+		if notifyStacked {
 			s.notifyVPNStacked(ctx, req.SubscriptionID, existing.ID, expireAt, baseSubscriptionID)
 		}
 
@@ -665,6 +729,9 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 		Email:          req.UserEmail,
 		DeviceID:       req.DeviceID,
 		IsCurrent:      true,
+		// 新开一期:只有本次渠道(迁移 014)。
+		Sources:           mergeSources(nil, req.Channel),
+		PlatformPeriodEnd: nextPlatformPeriodEnd(nil, req, false),
 	}
 
 	if err := s.vpnRepo.Create(ctx, vp); err != nil {
