@@ -33,6 +33,11 @@ type RefundRevokeRequest struct {
 	Days         int    `json:"days"`                         // 这笔订单买到的天数
 	TrafficBytes int64  `json:"traffic_bytes"`                // 这笔订单买到的流量(0 = 不扣流量)
 	Reason       string `json:"reason"`
+	// Months > 0:这笔是按自然月开通的(expireSpan.Months),扣回按自然月减再减 BonusDays,
+	// 与开通口径一致(否则年卡开通 12 个月、按 days_valid 360 天扣回会剩 5 天,2026-12-10)。
+	// Months == 0:按 Days。
+	Months    int `json:"months,omitempty"`
+	BonusDays int `json:"bonus_days,omitempty"`
 }
 
 // RefundRevoke 开通按"用户 + 线路"一份、多笔订单天数叠加,所以不能整条禁用(会误伤其它订单的时长):
@@ -42,7 +47,7 @@ func (s *VPNService) RefundRevoke(ctx context.Context, req *RefundRevokeRequest)
 	if s.refundRevocations == nil {
 		return nil, ErrRefundRevocationsNotWired
 	}
-	if req.UserID == "" || strings.TrimSpace(req.Ref) == "" || req.Days < 0 || req.TrafficBytes < 0 {
+	if req.UserID == "" || strings.TrimSpace(req.Ref) == "" || req.Days < 0 || req.TrafficBytes < 0 || req.Months < 0 || req.BonusDays < 0 {
 		return nil, fmt.Errorf("user_id and ref are required; days/traffic_bytes must be >= 0")
 	}
 	if models.IsCampaignPlanTier(req.PlanTier) {
@@ -81,7 +86,7 @@ func (s *VPNService) RefundRevoke(ctx context.Context, req *RefundRevokeRequest)
 	now := time.Now()
 	newExpire := now
 	if base != nil {
-		newExpire = base.AddDate(0, 0, -req.Days)
+		newExpire = revokeEnd(*base, req.Months, req.BonusDays, req.Days)
 	}
 	disable := !newExpire.After(now)
 	if disable {
@@ -121,7 +126,7 @@ func (s *VPNService) RefundRevoke(ctx context.Context, req *RefundRevokeRequest)
 	}
 	if s.logRepo != nil {
 		s.logRepo.LogActionWithMetadata(ctx, vp.ID, "vpn", "vpn_refund_revoked", vp.Status, "Service purchase refunded",
-			map[string]interface{}{"ref": req.Ref, "days": req.Days, "traffic_bytes": req.TrafficBytes,
+			map[string]interface{}{"ref": req.Ref, "days": req.Days, "months": req.Months, "bonus_days": req.BonusDays, "traffic_bytes": req.TrafficBytes,
 				"expire_at": newExpire.Format(time.RFC3339), "traffic_limit": newLimit, "disabled": disable})
 	}
 	return s.saveRefundRevocation(ctx, rec)
@@ -140,4 +145,13 @@ func (s *VPNService) saveRefundRevocation(ctx context.Context, rec *models.Refun
 		}
 	}
 	return rec, nil
+}
+
+// revokeEnd 从 base 扣回一笔订单的时长,口径与开通(expireSpan.endFrom)对称:
+// 按月开通的减自然月(目标月没有这一天落到月底)再减赠送天数;否则减天数。
+func revokeEnd(base time.Time, months, bonusDays, days int) time.Time {
+	if months > 0 {
+		return addCalendarMonths(base.AddDate(0, 0, -bonusDays), -months)
+	}
+	return base.AddDate(0, 0, -days)
 }

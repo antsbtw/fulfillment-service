@@ -138,3 +138,69 @@ func TestRefundRevoke_FailureNoopAndPromo(t *testing.T) {
 		t.Fatal("promo line must be rejected")
 	}
 }
+
+// 按自然月开通的订单按自然月扣回,与 expireSpan.endFrom 对称(2026-12-10 eBay 欺诈单:
+// 年卡开通 12 个月、按 days_valid 360 天扣回剩 5 天,账号一恢复线路就会被重新启用)。
+func TestRevokeEnd_CalendarMonthsMirrorsGrant(t *testing.T) {
+	base := time.Date(2026, 12, 10, 17, 1, 18, 0, time.UTC)
+	cases := []struct {
+		name               string
+		months, bonus, day int
+	}{
+		{"year card", 12, 0, 360},
+		{"month card", 1, 0, 30},
+		{"3 months + promo bonus", 3, 7, 90},
+	}
+	for _, c := range cases {
+		granted := expireSpan{Months: c.months, BonusDays: c.bonus, Days: c.day}.endFrom(base)
+		if got := revokeEnd(granted, c.months, c.bonus, c.day); !got.Equal(base) {
+			t.Errorf("%s: grant→revoke = %v, want back to %v", c.name, got, base)
+		}
+	}
+	// 老口径(无月数):按天
+	if got := revokeEnd(base, 0, 0, 30); !got.Equal(base.AddDate(0, 0, -30)) {
+		t.Errorf("days fallback = %v", got)
+	}
+	// 月底:1-31 开通 1 个月落 2-28,扣回落 1-28(扣多不扣少,不会留尾巴)
+	jan31 := time.Date(2027, 1, 31, 0, 0, 0, 0, time.UTC)
+	if got := revokeEnd(expireSpan{Months: 1}.endFrom(jan31), 1, 0, 30); got.After(jan31) {
+		t.Errorf("month-end revoke must not leave extra days: %v", got)
+	}
+}
+
+// 年卡叠在已过期线路上:按月扣回后 ≤ 现在 → 立即到期并禁用(不再剩 5 天)。
+func TestRefundRevoke_YearCardMonthsDisables(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	exp := expireSpan{Months: 12}.endFrom(now.Add(-time.Minute))
+	resi := paidRow("p-r", "u5", "uuid-r5", models.ProductFaceResidential, models.ServiceTierResidential, exp, 100*gib)
+	s, otun, _ := newRefundSvc(t, resi)
+	res, err := s.RefundRevoke(ctx, &RefundRevokeRequest{UserID: "u5", Ref: "card-1", PlanTier: "residential",
+		Days: 360, Months: 12, TrafficBytes: 100 * gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Disabled || otun.puts[0].Enabled == nil || *otun.puts[0].Enabled || resi.Status != models.VPNProvisionStatusDisabled {
+		t.Fatalf("year card refund must disable: res=%+v", res)
+	}
+	if res.NewExpireAt.After(time.Now().Add(time.Second)) {
+		t.Fatalf("new expire must be now, got %v", res.NewExpireAt)
+	}
+}
+
+// 年卡叠在还有剩余的付费线路上:扣回 12 个自然月,原有剩余保留。
+func TestRefundRevoke_YearCardMonthsKeepsPriorTime(t *testing.T) {
+	ctx := context.Background()
+	prior := time.Now().UTC().Add(20 * 24 * time.Hour).Truncate(time.Second)
+	exp := expireSpan{Months: 12}.endFrom(prior)
+	resi := paidRow("p-r", "u6", "uuid-r6", models.ProductFaceResidential, models.ServiceTierResidential, exp, 200*gib)
+	s, _, _ := newRefundSvc(t, resi)
+	res, err := s.RefundRevoke(ctx, &RefundRevokeRequest{UserID: "u6", Ref: "card-2", PlanTier: "residential",
+		Days: 360, Months: 12, TrafficBytes: 100 * gib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Disabled || !res.NewExpireAt.Equal(prior) || res.NewTrafficLimit != 100*gib {
+		t.Fatalf("prior paid time must survive: res=%+v want expire %v", res, prior)
+	}
+}
