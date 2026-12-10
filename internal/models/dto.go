@@ -48,6 +48,10 @@ type ProvisionRequest struct {
 	Currency     string     `json:"currency,omitempty"`
 	Quantity     int        `json:"quantity,omitempty"`
 	Months       int        `json:"months,omitempty"`
+	// QuotaMode 流量口径(2026-12-10,住宅 300G / 6 个月总量套餐):
+	//   - 空 / "monthly":TrafficLimit 是每月额度、每 30 天清零(现状);
+	//   - "total":TrafficLimit 是整段总量、期内不按月清零;叠加时只加总量本身,不乘月数。只支持住宅。
+	QuotaMode string `json:"quota_mode,omitempty"`
 
 	// Trial-specific
 	DeviceID string `json:"device_id,omitempty"`
@@ -62,6 +66,12 @@ type ProvisionRequest struct {
 	// DisplayName 仅 POST /my/node 内部使用:用户填的节点显示名,转交 hosting 落到节点上。
 	DisplayName string `json:"-"`
 }
+
+// QuotaModeTotal 见 ProvisionRequest.QuotaMode。
+const QuotaModeTotal = "total"
+
+// IsTotalQuota 本次开通的流量是否为整段总量。
+func (r *ProvisionRequest) IsTotalQuota() bool { return r != nil && r.QuotaMode == QuotaModeTotal }
 
 // ProvisionResponse is returned after starting provisioning
 type ProvisionResponse struct {

@@ -113,7 +113,12 @@ func (s *VPNService) ProvisionVPNUser(ctx context.Context, req *models.Provision
 		return s.provisionCampaign(ctx, req)
 	}
 	isTrial := req.BusinessType == models.BusinessTypeTrial || req.Channel == "trial"
-	if s.entitlementEnabled() && !isTrial {
+	if req.IsTotalQuota() && models.MapPlanToServiceTier(req.PlanTier) != models.ServiceTierResidential {
+		// 总量口径只在住宅面实现(otun-manager realm_users);标准面没有"不按月清零",宁可拒绝也不静默按月开。
+		return nil, fmt.Errorf("quota_mode=total is only supported for residential (plan_tier=%s)", req.PlanTier)
+	}
+	// 总量套餐一律走旧路径:记账层(entitlement profiles)还不认总量口径。
+	if s.entitlementEnabled() && !isTrial && !req.IsTotalQuota() {
 		return s.provisionViaEntitlement(ctx, req)
 	}
 	resp, err := s.provisionVPNUserLegacy(ctx, req)
@@ -575,7 +580,7 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 			baseSubscriptionID = ""
 		}
 
-		if err := s.syncOtunUserQuota(ctx, vpnUserID, serviceTier, req.UserID, req.UserEmail, trafficLimit, expireAt, stacked); err != nil {
+		if err := s.syncOtunUserQuota(ctx, vpnUserID, serviceTier, req.UserID, req.UserEmail, trafficLimit, expireAt, stacked, req.IsTotalQuota()); err != nil {
 			log.Printf("[VPNService] Warning: failed to update existing VPN user: %v", err)
 			if mixedStack {
 				// 混合叠加没写进 otun 就不能记 platform_period_end,否则平台重发这一期会被当成重放、这个月白付。
@@ -675,7 +680,7 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 	if existingOtunUUID != nil && *existingOtunUUID != "" {
 		// Reuse existing otun_uuid (e.g., trial → purchase conversion)
 		actualVPNUserID = *existingOtunUUID
-		if err := s.syncOtunUserQuota(ctx, actualVPNUserID, serviceTier, req.UserID, req.UserEmail, trafficLimit, expireAt, preserveUsed); err != nil {
+		if err := s.syncOtunUserQuota(ctx, actualVPNUserID, serviceTier, req.UserID, req.UserEmail, trafficLimit, expireAt, preserveUsed, req.IsTotalQuota()); err != nil {
 			return nil, fmt.Errorf("failed to update existing VPN user: %w", err)
 		}
 
@@ -697,6 +702,8 @@ func (s *VPNService) provisionVPNUserLegacy(ctx context.Context, req *models.Pro
 			TrafficLimit: trafficLimit,
 			ExpireAt:     expireAt.Format(time.RFC3339),
 			ServiceTier:  serviceTier,
+			// 总量套餐:期内不按月清零(otun-manager 把月度重置基准设为到期日)。
+			NoMonthlyReset: req.IsTotalQuota(),
 		}
 
 		otunResp, err := s.otunClient.CreateUser(ctx, otunReq)
@@ -900,7 +907,7 @@ func (s *VPNService) resolveDeprovisionTarget(ctx context.Context, userID string
 //
 // preserveUsed=true（付费同渠道叠加，2026-09-23）：告诉 otun-manager 这是"同一桶延长"，
 // 不要按"新到期更晚"清零 traffic_used（上限已由调用方累加）。其余路径传 false，行为不变。
-func (s *VPNService) syncOtunUserQuota(ctx context.Context, otunUUID, serviceTier, authUserID, email string, trafficLimit int64, expireAt time.Time, preserveUsed bool) error {
+func (s *VPNService) syncOtunUserQuota(ctx context.Context, otunUUID, serviceTier, authUserID, email string, trafficLimit int64, expireAt time.Time, preserveUsed, noMonthlyReset bool) error {
 	if serviceTier == models.ServiceTierResidential {
 		_, err := s.otunClient.CreateUser(ctx, &client.CreateVPNUserRequest{
 			UUID:                otunUUID, // 兼容携带;UPSERT 实际按 auth_user_id 定位,uuid 不变
@@ -910,6 +917,7 @@ func (s *VPNService) syncOtunUserQuota(ctx context.Context, otunUUID, serviceTie
 			ExpireAt:            expireAt.Format(time.RFC3339),
 			ServiceTier:         serviceTier,
 			PreserveTrafficUsed: preserveUsed,
+			NoMonthlyReset:      noMonthlyReset, // 总量套餐:期内不按月清零
 		})
 		return err
 	}
@@ -2049,7 +2057,7 @@ func resolvePaidStacking(existing *models.VPNProvision, live *client.VPNUserInfo
 			baseExpire.Format(time.RFC3339))
 	}
 	n := remainingUnresetPeriods(baseResetAt, *baseExpire, now)
-	limit := baseLimit + n*baseLimit + int64(span.purchasedMonths())*newMonthlyLimit
+	limit := baseLimit + n*baseLimit + span.addedLimit(newMonthlyLimit)
 	return span.endFrom(*baseExpire), limit, true
 }
 

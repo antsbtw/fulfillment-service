@@ -93,6 +93,8 @@ type CreateVPNUserRequest struct {
 	ServiceTier  string   `json:"service_tier,omitempty"` // basic, premium, residential
 	// ★付费同渠道叠加续购（2026-09-23）：true = 在未过期权益上叠加，otun-manager 不清零 traffic_used。
 	PreserveTrafficUsed bool `json:"preserve_traffic_used,omitempty"`
+	// ★总量套餐（2026-12-10）：true = 额度是整段总量，otun-manager 把月度重置基准设为到期日（只住宅面生效）。
+	NoMonthlyReset bool `json:"no_monthly_reset,omitempty"`
 	// ProductFace 产品面（otun-manager users.product_face，迁移 034）：basic(缺省) / campaign。
 	// otun 侧 (auth_user_id, product_face) 唯一——campaign 活动账号与 basic 账号同 auth_user_id 并存。
 	ProductFace string `json:"product_face,omitempty"`

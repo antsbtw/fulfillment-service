@@ -23,12 +23,14 @@ type expireSpan struct {
 	Months      int
 	BonusDays   int
 	PlatformEnd *time.Time
+	// TotalQuota 总量套餐(2026-12-10):本次的流量是整段总量,叠加时只加总量本身、不乘月数。
+	TotalQuota bool
 }
 
 // expireSpanOf 把开通请求转成时长。Days 与原 calculateExpireDays 同源;
 // Apple / Google 由平台定周期,不认 Months(上游也不会带)。
 func (s *VPNService) expireSpanOf(req *models.ProvisionRequest) expireSpan {
-	span := expireSpan{Days: s.calculateExpireDays(req.Channel, req.ExpireDays)}
+	span := expireSpan{Days: s.calculateExpireDays(req.Channel, req.ExpireDays), TotalQuota: req.IsTotalQuota()}
 	switch req.Channel {
 	case "apple", "google":
 		span.PlatformEnd = platformPeriodEnd(req, time.Now())
@@ -61,6 +63,14 @@ func platformPeriodEnd(req *models.ProvisionRequest, now time.Time) *time.Time {
 	}
 	end := req.PeriodEnd.UTC()
 	return &end
+}
+
+// addedLimit 叠加时本次加进去的流量:总量套餐是总量本身,按月套餐是 月数 × 每月额度。
+func (p expireSpan) addedLimit(newLimit int64) int64 {
+	if p.TotalQuota {
+		return newLimit
+	}
+	return int64(p.purchasedMonths()) * newLimit
 }
 
 // purchasedMonths 本次买了几个月(叠加时流量 = 月数 × 每月额度,2026-11-18)。
