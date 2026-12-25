@@ -182,11 +182,18 @@ func (c *SubscriptionClient) getUserSubscription(ctx context.Context, userID, ap
 		return nil, fmt.Errorf("subscription-service returned status %d", resp.StatusCode)
 	}
 
-	var result SubscriptionStatusResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	// ★按响应里的 has_active 定(#65,2026-12-25)。此前 200 一律置 HasActive=true:
+	// subscription-service 的读时判过期(09-06)与"cancelled 不算持有"(#64)在这里全部失效,
+	// 已过期 / 已终止的用户也被当"有订阅",ErrNoActiveSubscription(403 SUBSCRIPTION_EXPIRED)走不到。
+	// 兼容:响应里没有 has_active 字段(老版本 subscription-service)时保持原行为,按 200 = 有订阅。
+	var raw struct {
+		SubscriptionStatusResponse
+		HasActive *bool `json:"has_active"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
-
-	result.HasActive = true
+	result := raw.SubscriptionStatusResponse
+	result.HasActive = raw.HasActive == nil || *raw.HasActive
 	return &result, nil
 }
